@@ -1,6 +1,6 @@
 # GitHub Daily Auto-Commit Repository
 
-This repository automatically commits once daily at a specified time using GitHub Actions.
+This repository automatically makes **at least one commit every UTC day** using GitHub Actions. It is built so that a late, skipped or dropped GitHub cron run can't break your streak (see [Reliability](#reliability-why-it-doesnt-miss-a-day)).
 
 ## Why Use This?
 
@@ -16,7 +16,8 @@ By using the service below, you can track your total contributions, current stre
 
 ## How it works?
 
-- A GitHub Action runs on a scheduled cron job
+- A GitHub Action is triggered 8 times a day by cron (spread out on purpose)
+- The first run of each UTC day commits; later runs notice and exit in seconds
 - Python script updates commit and streak logs
 - All commits are permanently stored in `commits.json`
 - Daily streak progress is tracked in `streaks.json`
@@ -40,16 +41,55 @@ TIMEZONE = 'Asia/Karachi'  # For PKT
 TIMEZONE = 'UTC'           # For UTC
 ```
 
-The cron schedule uses UTC time. Here are some examples for different times:
+`TIMEZONE` only changes how times are *displayed* in the JSON files. Which
+day a commit belongs to is decided by GitHub, in UTC (see below).
 
-- `'0 0 * * *'` - 12:00 AM UTC (Midnight)
-- `'0 12 * * *'` - 12:00 PM UTC (Noon)
-- `'30 18 * * *'` - 6:30 PM UTC
-- `'0 6 * * *'` - 6:00 AM UTC
+## Reliability: why it doesn't miss a day
 
-**For Pakistan Time (PKT = UTC+5):**
-- For 12:00 AM PKT, use `'0 19 * * *'` (7:00 PM UTC)
-- For 6:00 AM PKT, use `'0 1 * * *'` (1:00 AM UTC)
+GitHub's cron scheduler is **best effort**. According to GitHub's docs, scheduled runs can be delayed during busy periods (the start of every hour is
+the busiest), and if load is high enough some queued runs can be dropped.
+A single trigger a day (especially at `:00`) can therefore start hours late or
+not at all, and one missed UTC day ends a streak.
+
+To make that practically impossible, this repo uses three layers:
+
+1. **8 triggers a day** in `.github/workflows/auto-comit.yml`, at odd minutes
+   (`00:37, 03:19, 06:53, 09:27, 12:41, 15:13, 18:47, 21:29` UTC). If some are late or
+   dropped, the others still land inside the same UTC day.
+2. **A "did we already commit today?" guard.** The first run of the UTC day
+   makes the commit; every later run checks the latest commit's UTC date and
+   exits within a few seconds. You still get exactly one entry per day in
+   `commits.json` / `streaks.json`.
+3. **Push retries** (up to 5 attempts, with a rebase in between) in case the
+   push races with something else.
+
+Runs are also serialized (`concurrency`) so a burst of late runs can't overlap.
+
+### Manual run
+
+Actions tab -> **Daily Auto Commit** -> **Run workflow**. Because of the guard,
+a manual run does nothing if today (UTC) already has a commit. Tick **force**
+to commit anyway.
+
+### Optional: bulletproof backup trigger (outside GitHub's scheduler)
+
+GitHub's own scheduler is still the single point of failure. To remove even
+that, let a free external cron service poke the workflow through the API. It is
+safe to combine with the built-in triggers because of the guard.
+
+1. Create a **fine-grained personal access token**: GitHub -> Settings ->
+   Developer settings -> Personal access tokens -> Fine-grained tokens.
+   Repository access: *only this repo*. Permission: **Actions -> Read and write**.
+2. At [cron-job.org](https://cron-job.org) (free) create a job that runs every
+   2-3 hours:
+   - URL: `https://api.github.com/repos/harys722/YOUR_REPO/actions/workflows/auto-comit.yml/dispatches`
+   - Method: `POST`
+   - Headers: `Accept: application/vnd.github+json`,
+     `Authorization: Bearer YOUR_TOKEN`, `X-GitHub-Api-Version: 2022-11-28`
+   - Body: `{"ref":"main"}`
+3. A successful call returns HTTP `204`.
+
+Replace `YOUR_REPO` with this repository's name and `main` with your default branch if different.
 
 ---
 

@@ -1,49 +1,100 @@
 name: Daily Auto Commit
 
+# ---------------------------------------------------------------------------
+# WHY THIS RUNS 8 TIMES A DAY
+# GitHub's cron scheduler is "best effort": runs can start hours late and,
+# under heavy load, can even be dropped. A single daily trigger is therefore
+# not enough to protect a streak. Instead there are 8 triggers spread across
+# the day (at odd minutes, because the top of the hour is the busiest time).
+#
+# Only the FIRST run of each UTC day actually commits. Every later run checks
+# "was there already a commit today (UTC)?" and exits in a few seconds.
+# GitHub counts contribution days in UTC, so the check is done in UTC too.
+# ---------------------------------------------------------------------------
 on:
   schedule:
-    # Runs at 01:00 AM UTC every day
-    # Adjust the time as needed (format: minute hour * * *)
-    - cron: '0 1 * * *'
-  
-  # Allows manual triggering from GitHub Actions tab
+    - cron: '37 0 * * *'
+    - cron: '19 3 * * *'
+    - cron: '53 6 * * *'
+    - cron: '27 9 * * *'
+    - cron: '41 12 * * *'
+    - cron: '13 15 * * *'
+    - cron: '47 18 * * *'
+    - cron: '29 21 * * *'
+
+  # Manual / external trigger (Actions tab, or the GitHub API - see README)
   workflow_dispatch:
+    inputs:
+      force:
+        description: 'Commit even if there is already a commit today (UTC)'
+        type: boolean
+        required: false
+        default: false
 
 permissions:
   contents: write  # Required for committing changes
 
+# Never let two runs overlap (late runs often arrive in a bunch)
+concurrency:
+  group: daily-auto-commit
+  cancel-in-progress: false
+
 jobs:
   auto-commit:
     runs-on: ubuntu-latest
-    
+
     steps:
     - name: Checkout repository
       uses: actions/checkout@v4
       with:
         token: ${{ secrets.GITHUB_TOKEN }}
         fetch-depth: 0
-    
+
+    - name: Already committed today (UTC)?
+      id: guard
+      env:
+        FORCE: ${{ github.event.inputs.force }}
+      run: |
+        last_ts="$(git log -1 --format=%ct 2>/dev/null || true)"
+        [ -z "$last_ts" ] && last_ts=0
+        last_day="$(date -u -d "@${last_ts}" +%Y-%m-%d)"
+        today="$(date -u +%Y-%m-%d)"
+        echo "Latest commit day (UTC): ${last_day} | Today (UTC): ${today}"
+        if [ "$last_day" = "$today" ] && [ "$FORCE" != "true" ]; then
+          echo "Today already has a commit - nothing to do."
+          echo "skip=true" >> "$GITHUB_OUTPUT"
+        else
+          echo "No commit yet today - making one."
+          echo "skip=false" >> "$GITHUB_OUTPUT"
+        fi
+
     - name: Set up Python
+      if: steps.guard.outputs.skip != 'true'
       uses: actions/setup-python@v4
       with:
         python-version: '3.x'
-    
+
     - name: Install dependencies
+      if: steps.guard.outputs.skip != 'true'
       run: |
         pip install pytz
-    
+
     - name: Create data directory
+      if: steps.guard.outputs.skip != 'true'
       run: mkdir -p data
-    
+
     - name: Run update script
+      if: steps.guard.outputs.skip != 'true'
       run: python update_activity.py
-    
+
     - name: Configure Git
+      if: steps.guard.outputs.skip != 'true'
       run: |
         git config --local user.email "${{ github.actor }}@users.noreply.github.com"
         git config --local user.name "${{ github.actor }}"
-    
+
     - name: Check for changes
+      if: steps.guard.outputs.skip != 'true'
       id: check_changes
       run: |
         if [ -n "$(git status --porcelain)" ]; then
@@ -51,10 +102,19 @@ jobs:
         else
           echo "changes=false" >> $GITHUB_OUTPUT
         fi
-    
+
     - name: Commit and push changes
-      if: steps.check_changes.outputs.changes == 'true'
+      if: steps.guard.outputs.skip != 'true' && steps.check_changes.outputs.changes == 'true'
       run: |
         git add .
-        git commit -m "🤖 Daily auto-commit $(date '+%Y-%m-%d %H:%M:%S UTC')"
-        git push
+        git commit -m "🤖 Daily auto-commit $(date -u '+%Y-%m-%d %H:%M:%S UTC')"
+        for attempt in 1 2 3 4 5; do
+          if git push; then
+            exit 0
+          fi
+          echo "Push failed (attempt ${attempt}/5) - rebasing and retrying..."
+          git pull --rebase || true
+          sleep $((attempt * 5))
+        done
+        echo "Push failed after 5 attempts"
+        exit 1
